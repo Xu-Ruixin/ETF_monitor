@@ -2,11 +2,13 @@ import argparse
 import json
 import os
 import smtplib
+import time
 from email.message import EmailMessage
 from email.utils import formatdate, make_msgid
 from datetime import datetime
 
 import yfinance as yf
+from yfinance.exceptions import YFRateLimitError
 
 # 监控配置
 TICKER = "VWCE.DE"
@@ -16,9 +18,9 @@ RECOVERY_AFTER_40 = 0.35  # 在达到 >=40% 后，回撤降到 <35% 时发送一
 RESTORE_THRESHOLD = 0.20  # 回撤降到 <=20% 时发送一次恢复提醒并重置状态
 
 # 邮件配置
-EMAIL_USER = os.environ["EMAIL_USER"]
-EMAIL_PASS = os.environ["EMAIL_PASS"]
-EMAIL_TO = os.environ["EMAIL_TO"]
+EMAIL_USER = os.environ.get("EMAIL_USER")
+EMAIL_PASS = os.environ.get("EMAIL_PASS")
+EMAIL_TO = os.environ.get("EMAIL_TO")
 SMTP_HOST = "smtp.gmail.com"
 SMTP_PORT = 465
 
@@ -87,19 +89,31 @@ def check_drawdown(test_drawdown=None, dry_run=False):
     if not dry_run and (not EMAIL_USER or not EMAIL_PASS):
         raise SystemExit("请先在 GitHub Secrets 中配置 EMAIL_USER 和 EMAIL_PASS。")
 
-    ticker = yf.Ticker(TICKER)
-    hist = ticker.history(period="max")
-
-    if hist.empty:
-        raise SystemExit("未获取到历史数据，请确认 ETF 代码是否正确。")
-
-    max_price = hist["Close"].max()
-    max_date = hist["Close"].idxmax().date().isoformat()
     if test_drawdown is not None:
+        max_price = 100.0
+        curr_price = max_price * (1 - test_drawdown)
+        max_date = "测试模式"
         drawdown = test_drawdown
-        curr_price = max_price * (1 - drawdown)
-        print("[测试模式] 模拟回撤比例。")
+        print("[测试模式] 模拟回撤比例，不请求 Yahoo Finance。")
     else:
+        hist = None
+        for attempt in range(1, 4):
+            try:
+                ticker = yf.Ticker(TICKER)
+                hist = ticker.history(period="max")
+                break
+            except YFRateLimitError:
+                if attempt == 3:
+                    raise
+                wait_seconds = 30 * attempt
+                print(f"Yahoo Finance 请求被限流，将在 {wait_seconds} 秒后重试（{attempt}/3）。")
+                time.sleep(wait_seconds)
+
+        if hist is None or hist.empty:
+            raise SystemExit("未获取到历史数据，请确认 ETF 代码是否正确。")
+
+        max_price = hist["Close"].max()
+        max_date = hist["Close"].idxmax().date().isoformat()
         curr_price = hist["Close"].iloc[-1]
         drawdown = (max_price - curr_price) / max_price
 
